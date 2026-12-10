@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "les-exp-compare"
+version = "0.2.0"
+description = "Half/half comparison images: LES (AVBP, line of sight or Abel) vs experimental camera images"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scipy",
+    "h5py",
+    "matplotlib",
+    "opencv-python-headless",
+    "tifffile",
+    "joblib",
+    "tomli; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+les-exp-compare = "les_exp_compare.cli:main"
+los-average = "les_exp_compare.los_average:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+les_exp_compare = ["parameters_template.toml"]

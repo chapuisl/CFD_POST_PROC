@@ -1,0 +1,82 @@
+# =========================================================================================
+#  les-exp-compare : parameters
+#  Run with:   les-exp-compare parameters.toml
+#  Relative paths are relative to the folder of THIS file.
+#  An optional value can be commented out (# ...) to use the default / automatic value.
+# =========================================================================================
+
+[paths]
+target      = "EXP/STD.tif"            # image of the calibration target (same camera as experiment)
+calibration = "calib_OH.json"          # saved calibration: reused if it exists (see recompute)
+experiment  = "EXP/OH-lifted.tif"      # experimental image (.tif stack averaged, .png, .jpg)
+background  = ""                       # background image subtracted from the experiment ("" = none)
+burner      = "burner_hylon.png"       # drawing of the burner below z = 0 ("" = none)
+los_file    = ""                       # LOS_*.h5 already computed by los_average ("" = computed)
+mesh        = "MESH/mesh.h5"           # AVBP mesh            (used when los_file = "")
+solution    = "SOLUT/sol_ave.h5"       # AVBP averaged solution (used when los_file = "")
+los_out_dir = "SAVE_LOS_average_results"   # where the computed LOS file is written
+output      = "RESULTS/cmp_HR"         # output prefix: <output>.png, .pdf, _calib.png, _data.h5
+
+[calibration]
+recompute     = false      # true: ignore the saved calibration and detect the target again
+square_mm     = 1.0        # side of one checkerboard square [mm]
+board_squares = [27, 27]   # number of squares of the board (exact centre); [] = estimated
+square_board  = true       # board with as many rows as columns (used when estimating)
+zc_mm         = 33.0       # height of the board centre above z = 0 [mm]  (priority 1)
+# z0_px       = 985.0      # image row of z = 0 on the axis                (priority 2)
+click         = false      # click on z = 0 in a window                    (priority 3)
+
+[domain]
+z_min  = -20.0             # [mm] bottom of the figure (LES inside the injector)
+z_max  = 45.0              # [mm] top of the figure
+# r_max = 28.0             # [mm] half width (default: common extent of LES and experiment)
+res_mm = 0.1               # [mm] spacing of the common grid
+
+[experiment]
+z_min         = 0.0        # [mm] experimental data are shown above this height only
+channel       = "lum"      # colour images: "lum", "r", "g" or "b"
+keep_negative = false      # false: negative intensities set to 0
+mirror        = false      # mirror the image (y -> -y)
+recenter      = false      # move the axis to the symmetry axis of the image
+side          = "right"    # half used: "right", "left" or "mean"
+label         = "Exp."
+
+[les]
+field   = "HR"             # field of Average/ (e.g. HR, YOH, T, T_rms)
+nb_cuts = 401              # number of x planes of the line of sight
+res_mm  = 0.2              # [mm] (y, z) spacing of the LOS map
+cores   = 13               # parallel processes
+mirror  = false            # mirror the LES map (y -> -y)
+side    = "left"           # half used: "left", "right" or "mean"
+label   = ""               # "" = "LES (<field>)"
+
+[processing]
+mode       = "los"         # "los": line-of-sight maps, "abel": same Abel inversion on both
+abel_reg   = 1.0           # Tikhonov regularisation of the Abel inversion (same for both)
+smooth_mm  = 0.0           # Gaussian smoothing [mm] applied to both maps
+norm       = "max"         # normalisation of each half: "max", "pct" or "none"
+percentile = 99.5          # used when norm = "pct"
+
+[burner]
+# Drawing of the burner (cut of the fluid domain: chamber on top, injector below). It is
+# placed automatically: z = 0 = bottom of the chamber, y = 0 = centre of the injector.
+draw_on   = "exp"          # half where it is drawn below z = 0: "exp", "les", "both", "none"
+dark_is   = "fluid"        # the dark (grey) pixels of the drawing are "fluid" or "solid"
+threshold = 235            # grey level separating dark and light pixels
+injector_width_mm  = 17.5  # width of the injector fluid passage just below z = 0 [mm] (scale)
+# chamber_width_mm = 76.0  # OR width of the chamber [mm] (scale)
+# extent_mm = [-46.0, 46.0, -15.0, 40.0]   # OR explicit extent of the drawing [y0, y1, z0, z1]
+extend      = true         # repeat the bottom of the drawing down to domain.z_min
+solid_color = "#8c8c8c"    # walls
+fluid_color = "#1e1e1e"    # passages below z = 0 ("" = transparent)
+
+[figure]
+cmap       = "inferno"     # colour map; "" = asked in the terminal
+vmax       = 1.0           # upper colour limit (normalised)
+nan_color  = "white"       # colour where there is no data (solid walls, below the exp. data)
+xlabel     = "y [mm]"
+cbar_label = ""            # "" = automatic
+title      = ""
+width_in   = 5.0           # figure width [inch]
+dpi        = 300
+formats    = ["png", "pdf"]
