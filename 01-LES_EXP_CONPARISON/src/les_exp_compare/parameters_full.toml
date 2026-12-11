@@ -1,0 +1,122 @@
+# =========================================================================================
+#  les-exp-compare : ALL parameters              (essential ones only: --init)
+#  Run with:   les-exp-compare parameters.toml
+#  Relative paths are relative to the folder of THIS file.
+#  An optional value can be commented out (# ...) to use the default / automatic value.
+# =========================================================================================
+
+[paths]
+# Several figures in one run: experiment_file, les.field, figure.cmap, figure.threshold_min and
+# figure.threshold_max can be lists, paired
+# by position (a single value is used for every figure).
+target            = "EXP/STD.tif"           # calibration target (same camera as the images)
+calibration       = "calib_OH.json"         # saved calibration: reused if it exists, else made
+                                            # interactively (one file per camera)
+experiment_folder = "EXP"                   # folder of the experimental images
+experiment_file   = ["OH-anchored.tif"]     # image(s) (.tif stack averaged, .png, .jpg)
+background        = ""                      # background image subtracted ("" = none)
+burner            = ""                      # drawing below z = 0 ("" = HYLON drawing of the package)
+mesh              = "MESH/mesh.h5"          # AVBP mesh
+solution          = "SOLUT/sol_ave.h5"      # AVBP averaged solution
+los_file          = ""                      # LOS_*.h5 already computed ("" = computed, then reused)
+cut_file          = ""                      # CUT_*.h5 (plane x = 0) ("" = next to the LOS file)
+los_out_dir       = "LOS_SAVE"              # where the computed LOS / CUT files are written
+output_folder     = "RESULTS"               # figures: <image>_<field>[_abel][_log].png/.pdf/_data.h5,
+                                            # calibration check: calib_<target>.png
+# output          = "RESULTS/cmp"           # fixed output prefix (single figure only)
+
+[calibration]
+# z = 0 and the axis y = 0 are placed with the mouse on the target the first time (two clicks,
+# each refined in a zoomed view, then a check view); the result is saved in paths.calibration.
+# les-exp-compare --recalibrate parameters.toml places them again.
+recompute     = false      # true: same as --recalibrate
+square_mm     = 1.0        # side of one checkerboard square [mm]
+board_squares = [27, 27]   # squares of the board (exact centre); [] = estimated from the target
+square_board  = true       # board with as many rows as columns (used when estimating)
+# Without a screen (cluster), give them instead of clicking:
+# zc_mm       = 33.0       # height of the board centre above z = 0 [mm]
+# z0_px       = 985.0      # or: image row of z = 0 on the axis
+# y0_mm       = 0.0        # axis y = 0 from the board centre [mm] (with zc_mm / z0_px)
+
+[domain]                   # all lengths come from the LES: a line commented out = LES extent
+z_min  = -10.0             # [mm] bottom of the figure (burner below z = 0)
+z_max  = 45.0              # [mm] top of the figure
+# r_max = 35.0             # [mm] half width (default: LES, within the experimental image)
+res_mm = 0.1               # [mm] spacing of the common grid
+
+[experiment]
+z_min         = 0.0        # [mm] experimental data are shown above this height only
+channel       = "lum"      # colour images: "lum", "r", "g" or "b"
+keep_negative = false      # false: negative intensities set to 0
+mirror        = false      # mirror the image (y -> -y)
+recenter      = false      # move the axis to the symmetry axis of the image
+side          = "right"    # half used: "right", "left" or "mean"
+label         = "Exp."
+
+[les]
+field   = ["YOH"]          # field(s) of Average/ shown (e.g. HR, YOH, T, T_rms), paired with
+                           # paths.experiment_file
+fraction = "Y"             # species fields: "Y" mass fraction (as in the solution) or "X" mole
+                           # fraction X_k = (Y_k/W_k) / sum_j (Y_j/W_j), computed at the nodes
+molar_masses = {}          # molar masses [g/mol] not found from the formula, e.g. { NNH = 29.02 }
+los_fields = "all"         # fields integrated in the LOS / CUT files: "all" (every field of
+                           # Average/, then any field can be shown without recomputing) or a list
+nb_cuts = 401              # number of x planes of the line of sight
+res_mm  = 0.2              # [mm] (y, z) spacing of the LOS map
+cores   = 13               # parallel processes
+mirror  = false            # mirror the LES map (y -> -y)
+side    = "left"           # half used: "left", "right" or "mean"
+label   = ""               # "" = "LES (<field>)"
+
+[processing]
+mode       = "los"         # "los": line-of-sight maps, "abel": same Abel inversion on both
+abel_reg   = 1.0           # Tikhonov regularisation of the Abel inversion (same for both)
+smooth_mm  = 0.0           # Gaussian smoothing [mm] applied to both maps
+norm       = "max"         # normalisation of each half: "max", "pct" or "none"
+percentile = 99.5          # used when norm = "pct"
+
+[geometry]
+les_z0      = "auto"       # z of the chamber back plane in the LES coordinates [mm], or "auto"
+                           # (detected on the cut x = 0); the LES is shifted so that it is z = 0
+below       = "drawing"    # below z = 0: "drawing" (burner drawing on both halves, data from
+                           # z = 0 only) or "les" (LES inside the injector, settings below)
+# --- below = "les": below z_cut the LES half shows the field on the plane x = 0 (walls in
+# nan_color) and the experimental half the mirrored LES geometry (fluid in fluid_color)
+z_cut       = 0.0          # [mm]
+les_below   = "cut"        # LES field below z_cut: "cut" (plane x = 0) or "los" (line of sight);
+                           # in both cases only the walls (solid at x = 0) are blanked
+below_norm  = "same"       # "same": field / its maximum over the whole height (same physical
+                           # scale as the flame); "own": field / its maximum below z_cut
+exp_mirror  = true         # draw the LES geometry (mirrored) on the experimental half
+fluid_color = "black"
+
+[burner]                   # used with geometry.below = "drawing"
+injector_width_mm = "auto" # width of the injector body of the drawing [mm]; "auto" = width of the
+                           # injector passage of the LES at the back plane (cut x = 0)
+center            = "auto" # y of the injector axis [mm]; "auto" = centre of the LES injector
+z0_row            = "auto" # image row of the drawing at z = 0 (top of the plates); "auto" =
+                           # first row of the plates; parts above it (injector lip) are drawn too
+
+[figure]
+cmap       = ["Inferno"]   # colour map(s), one per figure or one for all; "" = asked
+                           # (ParaView names listed at the end of this file, or matplotlib)
+log        = false         # true: logarithmic colour scale
+log_min    = 1e-3          # lower limit of the log scale (normalised; smaller values shown at it)
+vmax       = 1.0           # upper colour limit (normalised)
+threshold_min = ""         # hide values (normalised, both halves) below it, e.g. 0.05; one per
+                           # figure as a list paired with the images: [0.05, 0.1, ""]; "" = none
+threshold_max = ""         # hide values above it (same rules)
+threshold  = ""            # same threshold for every figure: minimum or [min, max]
+                           # (used only when threshold_min and threshold_max are "")
+threshold_color = ""       # colour of the hidden values; "" = nan_color (as in ParaView)
+nan_color  = "white"       # colour where there is no data (walls, outside the images)
+xlabel     = "y [mm]"
+cbar_label = ""            # "" = automatic
+title      = ""
+width_in   = 5.0           # figure width [inch]
+dpi        = 300
+formats    = ["png", "pdf"]
+
+# Colour maps of ParaView (exact names, without case); any matplotlib name works too
+# ("hot", "inferno" ...), "_r" at the end reverses a map:
+#   {PARAVIEW_CMAPS}

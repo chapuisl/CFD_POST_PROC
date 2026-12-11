@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 import cv2
 import h5py
@@ -32,13 +33,13 @@ def resample_exp(img: np.ndarray, cal: dict, yg: np.ndarray, zg: np.ndarray) -> 
                      borderMode=cv2.BORDER_CONSTANT, borderValue=np.nan).astype(np.float64)
 
 
-# Description : Read a LOS map written by los_average.py.
-#@input  : path (str) : LOS_*.h5 file
+# Description : Read a map written by los_average.write_h5_xmf (LOS or cut file).
+#@input  : path (str) : LOS_*.h5 or CUT_*.h5 file
 #@input  : field (str) : field name
-#@return: tuple (yg [mm], zg [mm], val (nz, ny))
-def read_los_file(path: str, field: str):
+#@return: tuple (yg [mm], zg [mm], val (nz, ny), fluid fraction (nz, ny))
+def read_map_file(path: str, field: str):
     if not os.path.isfile(path):
-        fail(f"LOS file not found: {path}")
+        fail(f"file not found: {path}")
     with h5py.File(path, "r") as f:
         if "Fields" not in f or field not in f["Fields"]:
             have = sorted(f["Fields"].keys()) if "Fields" in f else []
@@ -46,34 +47,177 @@ def read_los_file(path: str, field: str):
         yg = f["Coordinates/y"][()] / los.MM
         zg = f["Coordinates/z"][()] / los.MM
         val = f[f"Fields/{field}"][()].reshape(zg.size, yg.size)
-    return yg, zg, val
+        frac = (f["Fields/fluid_fraction"][()].reshape(zg.size, yg.size)
+                if "fluid_fraction" in f["Fields"] else np.isfinite(val).astype(float))
+    return yg, zg, val, frac
 
 
-# Description : LOS integration along x of one field with los_average (the LOS file is
-#               written so that it can be reused through paths.los_file).
+# Description : True if a map file exists and contains the field.
+#@input  : path (str) : map file
+#@input  : field (str) : field name
+#@return: bool
+def has_field(path: str, field: str) -> bool:
+    try:
+        with h5py.File(path, "r") as f:
+            return "Fields" in f and field in f["Fields"]
+    except OSError:
+        return False
+
+
+ATOMIC_MASS = {"AR": 39.948, "HE": 4.0026, "H": 1.008, "C": 12.011, "N": 14.007,
+               "O": 15.999}                                      # g/mol
+
+
+# Description : Name of the mole fraction of a mass fraction field (YOH -> XOH).
+#@input  : name (str) : field name
+#@return: str : mole fraction name (unchanged if not a species mass fraction)
+def to_mole_name(name: str) -> str:
+    return "X" + name[1:] if is_species(name) else name
+
+
+# Description : True for a species mass fraction field of Average/ (Y + formula, not the second
+#               moments Y2...).
+#@input  : name (str) : field name
+#@return: bool
+def is_species(name: str) -> bool:
+    return bool(re.fullmatch(r"Y[A-Z][A-Za-z0-9]*", name))
+
+
+# Description : Molar mass of a species from its formula (NH2, H2O, N2O, AR ...).
+#@input  : formula (str) : species formula as in the field name (without the leading Y / X)
+#@input  : table (dict) : user molar masses [g/mol] (les.molar_masses), used first
+#@return: float : molar mass [g/mol]
+def molar_mass(formula: str, table: dict) -> float:
+    if formula in table:
+        return float(table[formula])
+    m, i, f = 0.0, 0, formula.upper()
+    while i < len(f):
+        el = next((e for e in ("AR", "HE") if f.startswith(e, i)), None) or f[i]
+        if el not in ATOMIC_MASS:
+            fail(f"molar mass of '{formula}' unknown: add it to les.molar_masses "
+                 f'(e.g. molar_masses = {{ {formula} = 30.0 }})')
+        i += len(el)
+        num = re.match(r"\d+", f[i:])
+        n = int(num.group()) if num else 1
+        i += len(num.group()) if num else 0
+        m += n * ATOMIC_MASS[el]
+    return m
+
+
+# Description : Mole fractions at the nodes from the mean mass fractions of every species:
+#               X_k = (Y_k / W_k) / sum_j (Y_j / W_j).
+#@input  : path (str) : averaged solution
+#@input  : species (list[str]) : mass fraction fields (Y...)
+#@input  : wanted (list[str]) : mole fraction fields to return (X...)
+#@input  : used (np.ndarray) : window nodes, nnode (int) : number of mesh nodes
+#@input  : table (dict) : user molar masses
+#@return: np.ndarray (len(wanted), len(used))
+def mole_fractions(path, species, wanted, used, nnode, table):
+    Y = los.read_fields(path, species, species, {}, used, nnode)
+    W = np.array([molar_mass(s[1:], table) for s in species])
+    n = Y / W[:, None]
+    tot = n.sum(axis=0)
+    tot[tot <= 0] = np.nan
+    idx = [species.index("Y" + w[1:]) for w in wanted]
+    return n[idx] / tot
+
+
+# Description : LES maps of every field (les.los_fields, default all the fields of Average/)
+#               from the mesh and the averaged solution, with one mesh reading:
+#                 LOS : mean along x (line of sight, like the camera), z in [z_lo, z_hi]
+#                 CUT : field on the plane x = 0 (true geometry: NaN in the walls),
+#                       z in [z_lo, z_hi] (its maximum is the colour reference below z_cut)
+#               Both are written in paths.los_out_dir (LOS_<solution>.h5, CUT_<solution>.h5).
 #@input  : cfg (dict) : parameters
-#@input  : z_lo, z_hi (float) : z window [mm]
-#@return: tuple (yg [mm], zg [mm], val (nz, ny), path of the LOS file)
-def compute_los(cfg: dict, z_lo: float, z_hi: float):
+#@input  : need_los, need_cut (bool) : maps to compute
+#@input  : z_lo, z_hi (float | None) : z bounds [mm] (None = mesh extent)
+#@input  : z_cut (float) : geometry.z_cut [mm] (unused, kept for the call signature)
+#@return: dict : 'los' and/or 'cut' -> (yg, zg, val of les.field, frac, path)
+def compute_les(cfg: dict, need_los: bool, need_cut: bool, z_lo, z_hi, z_cut) -> dict:
     p, le = cfg["paths"], cfg["les"]
     for k in ("mesh", "solution"):
-        if not os.path.isfile(p[k]):
-            fail(f"paths.{k} not found: {p[k]}")
-    los.Z_BOT, los.Z_TOP = z_lo, z_hi
+        if not p[k] or not os.path.isfile(p[k]):
+            fail(f"paths.{k} not found: {p[k] or '(empty)'}")
+    top = z_hi
+    # 5 mm margin: the LES may be shifted afterwards so that z = 0 is the chamber back plane
+    w_lo = -1e9 if z_lo is None else z_lo - 5.0
+    w_hi = 1e9 if top is None else top + 5.0
+    los.Z_BOT, los.Z_TOP = w_lo, w_hi
     los.INTEGRAL = False
-    out_fields, raw, rms = los.resolve_fields([le["field"]], los.average_fields(p["solution"]))
-    coords, tets, tbox, used, nnode, _ = los.read_mesh(p["mesh"], z_lo * los.MM, z_hi * los.MM)
-    los.info("Window", f"z = [{z_lo:.1f}, {z_hi:.1f}] mm, {tets.shape[0]:,} tetrahedra")
+    # every field of Average/ (or les.los_fields) is integrated in the same pass: the location
+    # of the lattice points in the cells is shared, and the files can serve any field later
+    avail = los.average_fields(p["solution"])
+    req = sorted(avail) if le["los_fields"] == "all" else list(le["los_fields"])
+    if le["field"] not in req:
+        req.append(le["field"])
+    # mole fractions: computed at the nodes from all the species, then integrated like a field
+    species = sorted(n for n in avail if is_species(n))
+    want_x = [n for n in req if n.startswith("X") and "Y" + n[1:] in species]
+    if le["fraction"] == "X":                       # every species, for later fields too
+        want_x = sorted(set(want_x) | {to_mole_name(s) for s in species
+                                       if le["los_fields"] == "all" or s in req})
+    req = [n for n in req if n not in want_x]
+    out_fields, raw, rms = los.resolve_fields(req, avail)
+    coords, tets, tbox, used, nnode, _ = los.read_mesh(p["mesh"], w_lo * los.MM, w_hi * los.MM)
+    los.info("Mesh window", f"z = [{tbox[:, 4].min() / los.MM:.1f}, "
+                            f"{tbox[:, 5].max() / los.MM:.1f}] mm, {tets.shape[0]:,} tetrahedra")
     xg, yg, zg = los.build_grid(tbox, le["nb_cuts"], le["res_mm"] * los.MM)
     F = los.read_fields(p["solution"], out_fields, raw, rms, used, nnode)
-    n_cores = min(le["cores"], xg.size)
-    sums, count, _ = los.los_integrate(xg, yg, zg, coords, tets, tbox, F, n_cores)
-    val = sums[0] / xg.size
-    val[count == 0] = np.nan
-    name = "LOS_" + os.path.splitext(os.path.basename(p["solution"]))[0]
+    if want_x:
+        F = np.concatenate([F, mole_fractions(p["solution"], species, want_x, used, nnode,
+                                              le["molar_masses"])])
+        out_fields = out_fields + want_x
+        los.info("Mole fractions", f"{len(want_x)} from {len(species)} species")
+    los.info("Fields", f"{len(out_fields)} ({', '.join(out_fields[:6])}"
+                       f"{', ...' if len(out_fields) > 6 else ''}), {los.nbytes(F.nbytes)} in memory")
+    name = os.path.splitext(os.path.basename(p["solution"]))[0]
     os.makedirs(p["los_out_dir"], exist_ok=True)
-    los.write_h5_xmf(p["los_out_dir"], name, xg, yg, zg, {le["field"]: val}, count / xg.size)
-    return yg / los.MM, zg / los.MM, val, os.path.join(p["los_out_dir"], name + ".h5")
+    out = {}
+    if need_los:
+        sums, count, _ = los.los_integrate(xg, yg, zg, coords, tets, tbox, F,
+                                           min(le["cores"], xg.size))
+        maps = {}
+        for k, fname in enumerate(out_fields):
+            v = sums[k] / xg.size
+            v[count == 0] = np.nan
+            maps[fname] = v
+        frac = count / xg.size
+        los.write_h5_xmf(p["los_out_dir"], "LOS_" + name, xg, yg, zg, maps, frac)
+        out["los"] = (yg / los.MM, zg / los.MM, maps[le["field"]], frac,
+                      os.path.join(p["los_out_dir"], f"LOS_{name}.h5"))
+    if need_cut:
+        zc = zg
+        x0 = np.array([0.0])
+        sums, count, _ = los.los_integrate(x0, yg, zc, coords, tets, tbox, F, 1)
+        maps = {}
+        for k, fname in enumerate(out_fields):
+            v = sums[k].copy()
+            v[count == 0] = np.nan
+            maps[fname] = v
+        los.write_h5_xmf(p["los_out_dir"], "CUT_" + name, x0, yg, zc, maps, count.astype(float))
+        out["cut"] = (yg / los.MM, zc / los.MM, maps[le["field"]], count.astype(float),
+                      os.path.join(p["los_out_dir"], f"CUT_{name}.h5"))
+    return out
+
+
+# Description : z of the chamber back plane in the LES coordinates, from the fluid mask of the
+#               cut x = 0: lowest z from which the fluid fills the outer part of the chamber
+#               (|y| between 60 % and 95 % of the LES half width) over at least 1 mm.
+#@input  : ys, zs (np.ndarray) : cut axes [mm]
+#@input  : frac (np.ndarray (nz, ny)) : fluid indicator of the cut (> 0.5 = fluid)
+#@return: float | None : z of the back plane [mm] (None if not found in the window)
+def detect_backplane(ys: np.ndarray, zs: np.ndarray, frac: np.ndarray):
+    R = min(-ys[0], ys[-1])
+    outer = (np.abs(ys) >= 0.6 * R) & (np.abs(ys) <= 0.95 * R)
+    if outer.sum() < 2:
+        return None
+    wide = (frac[:, outer] > 0.5).mean(axis=1) > 0.5            # chamber rows
+    dz = zs[1] - zs[0]
+    n = max(2, int(np.ceil(1.0 / dz)))                           # 1 mm of chamber above
+    for k in range(1, wide.size - n):
+        if not wide[k - 1] and wide[k:k + n].all():
+            return float(0.5 * (zs[k - 1] + zs[k]))
+    return None
 
 
 # Description : Interpolate a map on the common grid.

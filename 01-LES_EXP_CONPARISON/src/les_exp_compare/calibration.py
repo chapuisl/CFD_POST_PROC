@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 import cv2
 import numpy as np
@@ -16,7 +17,7 @@ from matplotlib import pyplot as plt
 from scipy.ndimage import label
 
 from .images import read_image, to_uint8
-from .los_average import fail, info, warn
+from .los_average import fail, info, paint, warn
 
 SCORE_FRAC = 0.35        # a square belongs to the board if its checker score > SCORE_FRAC * ref
 
@@ -309,15 +310,26 @@ def axes_permutation(J: np.ndarray) -> np.ndarray:
     return best
 
 
-# Description : Physical (y, z) [mm] -> pixel mapping of a calibration.
+# Description : Physical (y, z) [mm] -> pixel mapping of a calibration. y0_mm is the position of
+#               the burner axis from the board centre, zc_mm the height of the board centre
+#               above z = 0.
 #@input  : cal (dict) : calibration
 #@input  : Y, Z (np.ndarray) : physical coordinates [mm]
 #@return: np.ndarray (..., 2) : pixel coordinates (col, row)
 def phys_to_px(cal: dict, Y: np.ndarray, Z: np.ndarray) -> np.ndarray:
     R = np.asarray(cal["R"])
-    d = np.stack([Y, Z - cal["zc_mm"]], axis=-1)
+    d = np.stack([Y + cal.get("y0_mm", 0.0), Z - cal["zc_mm"]], axis=-1)
     b = np.asarray(cal["centre_mm"]) + d @ R.T
     return apply_h(np.asarray(cal["H"]), b)
+
+
+# Description : Offset (y, z) [mm] of a pixel from the board centre, in the physical axes.
+#@input  : cal (dict) : calibration (zc_mm and y0_mm not needed)
+#@input  : p (array (2,)) : pixel (col, row)
+#@return: np.ndarray (2,) : (dy, dz) [mm]
+def board_offset(cal: dict, p) -> np.ndarray:
+    b = apply_h(np.linalg.inv(np.asarray(cal["H"])), np.asarray(p, np.float64))
+    return np.asarray(cal["R"]).T @ (b - np.asarray(cal["centre_mm"]))
 
 
 # Description : Height of the board centre above z = 0, from one pixel lying on z = 0.
@@ -325,36 +337,152 @@ def phys_to_px(cal: dict, Y: np.ndarray, Z: np.ndarray) -> np.ndarray:
 #@input  : p (array (2,)) : pixel (col, row) on the z = 0 line
 #@return: float : zc [mm]
 def zc_from_pixel(cal: dict, p) -> float:
-    b = apply_h(np.linalg.inv(np.asarray(cal["H"])), np.asarray(p, np.float64))
-    d = np.asarray(cal["R"]).T @ (b - np.asarray(cal["centre_mm"]))
-    return float(-d[1])
+    return float(-board_offset(cal, p)[1])
 
 
-# Description : Let the user click on z = 0 in the target image.
-#@input  : img (np.ndarray) : target image
-#@input  : cal (dict) : calibration (for the axis drawing)
-#@return: np.ndarray (2,) : clicked pixel
-def click_z0(img: np.ndarray, cal: dict) -> np.ndarray:
-    for backend in ("TkAgg", "QtAgg", "Qt5Agg", "GTK3Agg", "MacOSX"):
+# Description : Switch matplotlib to an interactive backend (None if there is no display).
+#@return: str | None : backend name
+def interactive_backend():
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY")
+                                                 or os.environ.get("WAYLAND_DISPLAY")):
+        return None
+    for backend in ("MacOSX", "QtAgg", "Qt5Agg", "TkAgg", "GTK3Agg", "WXAgg"):
         try:
             plt.switch_backend(backend)
-            break
+            return backend
         except Exception:
             continue
-    else:
-        fail("no interactive matplotlib backend: use --zc-mm or --z0-px instead of --click")
-    fig, ax = plt.subplots(figsize=(8, 8))
-    ax.imshow(to_uint8(img), cmap="gray")
-    c = cal["centre_px"]
-    ax.axvline(c[0], color="c", lw=0.8)
-    ax.plot(*c, "c+", ms=15)
-    ax.set_title("Click on z = 0 (flat face of the injector / chamber back plane)")
-    pts = plt.ginput(1, timeout=0)
+    return None
+
+
+# Description : Draw the calibration overlay: 5 mm grid, axis y = 0 (yellow), z = 0 (red),
+#               detected board and its centre (cyan).
+#@input  : ax (Axes) : axes showing the target image
+#@input  : cal (dict) : calibration
+#@return: None
+def draw_overlay(ax, cal: dict) -> None:
+    for y in np.arange(-100, 101, 5):
+        p = phys_to_px(cal, np.full(200, float(y)), np.linspace(-20, 150, 200))
+        ax.plot(p[:, 0], p[:, 1], color="y" if y == 0 else "w", lw=1.2 if y == 0 else 0.3,
+                alpha=0.9 if y == 0 else 0.5)
+    for z in np.arange(-20, 151, 5):
+        p = phys_to_px(cal, np.linspace(-100, 100, 200), np.full(200, float(z)))
+        ax.plot(p[:, 0], p[:, 1], color="r" if z == 0 else "w", lw=1.2 if z == 0 else 0.3,
+                alpha=0.9 if z == 0 else 0.5)
+    c = phys_to_px(cal, np.array(-cal.get("y0_mm", 0.0)), np.array(cal["zc_mm"]))
+    ax.plot(*c, "c+", ms=18, mew=2)
+    if cal.get("box_mm"):
+        bx = apply_h(np.asarray(cal["H"]), np.asarray(cal["box_mm"]))
+        ax.plot(bx[:, 0], bx[:, 1], "c-", lw=1.0)
+
+
+# Description : One point clicked in two steps: a rough click on the whole image, then a
+#               precise click in a zoomed view around it. Enter (or a right click) on the first
+#               view returns None (keep the default); on the zoomed view it keeps the rough
+#               click.
+#@input  : u8 (np.ndarray uint8) : image shown
+#@input  : title (str) : instruction
+#@input  : half_px (float) : half size of the zoomed view [px]
+#@input  : draw (callable | None) : draw(ax) adds guides to both views
+#@return: np.ndarray (2,) | None : clicked pixel (col, row)
+def click_point(u8: np.ndarray, title: str, half_px: float, draw=None):
+    from matplotlib.backend_bases import MouseButton
+    H_, W_ = u8.shape
+    fig, ax = plt.subplots(figsize=(9, 9))
+    ax.imshow(u8, cmap="gray")
+    if draw:
+        draw(ax)
+    ax.set_xlim(0, W_)
+    ax.set_ylim(H_, 0)
+    ax.set_title(title + "\n(left click; Enter or right click = keep the default)", fontsize=10)
+    pts = plt.ginput(1, timeout=0, mouse_add=MouseButton.LEFT, mouse_pop=None,
+                     mouse_stop=MouseButton.RIGHT)
     plt.close(fig)
-    plt.switch_backend("Agg")
     if not pts:
-        fail("no point clicked")
-    return np.array(pts[0])
+        return None
+    x, y = pts[0]
+    fig, ax = plt.subplots(figsize=(9, 9))
+    ax.imshow(u8, cmap="gray", interpolation="nearest")
+    if draw:
+        draw(ax)
+    ax.plot(x, y, "m+", ms=25, mew=1)
+    ax.set_xlim(max(0, x - half_px), min(W_, x + half_px))
+    ax.set_ylim(min(H_, y + half_px), max(0, y - half_px))
+    ax.set_title("Zoom: click precisely (Enter = keep the first click)", fontsize=10)
+    pts2 = plt.ginput(1, timeout=0, mouse_add=MouseButton.LEFT, mouse_pop=None,
+                      mouse_stop=MouseButton.RIGHT)
+    plt.close(fig)
+    return np.array(pts2[0] if pts2 else (x, y), dtype=float)
+
+
+# Description : Interactive placement of z = 0 and of the axis y = 0 on the target image,
+#               then a check view with the mm grid (Enter: accept, r: redo).
+#@input  : img (np.ndarray) : target image
+#@input  : cal (dict) : calibration (board detected; zc_mm / y0_mm are set here)
+#@return: None (cal updated)
+def interactive_calibration(img: np.ndarray, cal: dict) -> None:
+    backend = interactive_backend()
+    if backend is None:
+        fail("no display to place z = 0 and the axis interactively. Run the calibration once on "
+             "a machine with a screen (it is saved in paths.calibration and reused), or set "
+             "calibration.zc_mm (and calibration.y0_mm) in the parameters")
+    u8 = to_uint8(img)
+    half = max(25.0, 3.0 * cal["scale_px_mm"])                     # zoom: +-3 mm
+    c = np.asarray(cal["centre_px"])
+    print(paint("\n      Interactive calibration (a window opens)", "bold"))
+    try:
+        while True:
+            def guides_z(ax):
+                bx = apply_h(np.asarray(cal["H"]), np.asarray(cal["box_mm"]))
+                ax.plot(bx[:, 0], bx[:, 1], "c-", lw=0.8)
+                ax.plot(*c, "c+", ms=15, mew=1.5)
+
+            p = None
+            while p is None:
+                info("Step 1/2", "click on z = 0 (chamber back plane / bottom of the cylinder)")
+                p = click_point(u8, "1/2  Click on z = 0: chamber back plane (bottom of the "
+                                    "cylinder)", half, guides_z)
+                if p is None:
+                    warn("z = 0 is required: click on it")
+            cal["zc_mm"] = zc_from_pixel(cal, p)
+            cal["y0_mm"] = 0.0
+
+            def guides_y(ax):
+                guides_z(ax)
+                q = phys_to_px(cal, np.linspace(-100, 100, 200), np.zeros(200))
+                ax.plot(q[:, 0], q[:, 1], "r-", lw=1.0)
+                q = phys_to_px(cal, np.zeros(200), np.linspace(-20, 150, 200))
+                ax.plot(q[:, 0], q[:, 1], "y--", lw=1.0)
+
+            info("Step 2/2", "click on the burner axis y = 0, or Enter to keep the board centre")
+            p = click_point(u8, "2/2  Click on the burner axis y = 0 (yellow dashes: board "
+                                "centre)", half, guides_y)
+            if p is not None:
+                cal["y0_mm"] = float(board_offset(cal, p)[0])
+
+            fig, ax = plt.subplots(figsize=(9, 9))
+            ax.imshow(u8, cmap="gray")
+            draw_overlay(ax, cal)
+            ax.set_xlim(0, u8.shape[1])
+            ax.set_ylim(u8.shape[0], 0)
+            ax.set_title(f"z = 0 at {cal['zc_mm']:.2f} mm below the board centre, axis at "
+                         f"{cal['y0_mm']:+.2f} mm from it\n"
+                         "Enter / click: accept      r: redo", fontsize=10)
+            key = {}
+            fig.canvas.mpl_connect("key_press_event", lambda e: key.update(k=e.key))
+            redo = False
+            while plt.fignum_exists(fig.number):
+                r = plt.waitforbuttonpress(timeout=-1)
+                if r is None:
+                    break
+                redo = bool(r) and key.get("k") in ("r", "R")
+                break
+            plt.close(fig)
+            if not redo:
+                return
+            info("Redo", "z = 0 and axis placed again")
+    finally:
+        plt.switch_backend("Agg")
 
 
 # Description : Build the calibration of one camera, or read the saved one.
@@ -363,13 +491,20 @@ def click_z0(img: np.ndarray, cal: dict) -> np.ndarray:
 def calibrate(cfg: dict):
     p, c = cfg["paths"], cfg["calibration"]
     saved = p["calibration"]
-    if saved and os.path.isfile(saved) and not c["recompute"]:
+    reuse = saved and os.path.isfile(saved) and not c["recompute"] and not cfg.get("_recalibrate")
+    if reuse:
         with open(saved) as f:
             cal = json.load(f)
-        info("Calibration file", f"{saved}  (set calibration.recompute = true to redo it)")
+        if p["target"] and os.path.abspath(cal.get("target", "")) != os.path.abspath(p["target"]):
+            warn(f"{os.path.basename(saved)} was made with {cal.get('target')}, not with "
+                 f"paths.target = {p['target']}: calibration recomputed")
+            reuse = False
+    if reuse:
+        info("Calibration file", f"{saved}  (les-exp-compare --recalibrate to redo it)")
         info("Scale", f"{cal['scale_px_mm']:.3f} px/mm  (target {os.path.basename(cal['target'])})")
         info("Board", f"{cal['n_squares'][0]} x {cal['n_squares'][1]} squares")
         info("z = 0", f"{cal['zc_mm']:.3f} mm below the board centre")
+        info("Axis y = 0", f"{cal.get('y0_mm', 0.0):+.3f} mm from the board centre")
         img = read_image(cal["target"])[0] if os.path.isfile(cal["target"]) else None
         return cal, img
     if not p["target"]:
@@ -397,19 +532,19 @@ def calibrate(cfg: dict):
     info("Rotation", f"{angle:+.2f}°")
     info("Board centre (axis)", f"col {b['centre_px'][0]:.1f}, row {b['centre_px'][1]:.1f} px")
 
-    if c["zc_mm"] is not None:
+    cal["y0_mm"] = float(c["y0_mm"])
+    if c["zc_mm"] is not None:                     # non-interactive fallbacks
         cal["zc_mm"] = float(c["zc_mm"])
         src = "calibration.zc_mm"
     elif c["z0_px"] is not None:
         cal["zc_mm"] = zc_from_pixel(cal, [b["centre_px"][0], c["z0_px"]])
         src = f"calibration.z0_px = {c['z0_px']}"
-    elif c["click"]:
-        cal["zc_mm"] = zc_from_pixel(cal, click_z0(img, cal))
-        src = "click"
-    else:
-        fail("z = 0 is not defined: set calibration.zc_mm (height of the board centre above "
-             "z = 0), calibration.z0_px (image row of z = 0) or calibration.click = true")
+    else:                                          # default: placed with the mouse
+        interactive_calibration(img, cal)
+        src = "clicked"
     info("z = 0", f"{cal['zc_mm']:.3f} mm below the board centre ({src})")
+    info("Axis y = 0", f"{cal['y0_mm']:+.3f} mm from the board centre"
+                       + (" (board centre)" if cal["y0_mm"] == 0 else f" ({src})"))
     if saved:
         os.makedirs(os.path.dirname(saved) or ".", exist_ok=True)
         with open(saved, "w") as f:
@@ -427,20 +562,7 @@ def plot_calibration(path: str, img: np.ndarray, cal: dict) -> None:
     fig, ax = plt.subplots(figsize=(7, 7))
     ax.imshow(to_uint8(img), cmap="gray")
     H_, W_ = img.shape
-    # mm grid every 5 mm
-    for y in np.arange(-100, 101, 5):
-        p = phys_to_px(cal, np.full(200, y), np.linspace(-20, 150, 200))
-        ax.plot(p[:, 0], p[:, 1], color="y" if y == 0 else "w", lw=1.2 if y == 0 else 0.3,
-                alpha=0.9 if y == 0 else 0.5)
-    for z in np.arange(-20, 151, 5):
-        p = phys_to_px(cal, np.linspace(-100, 100, 200), np.full(200, z))
-        ax.plot(p[:, 0], p[:, 1], color="r" if z == 0 else "w", lw=1.2 if z == 0 else 0.3,
-                alpha=0.9 if z == 0 else 0.5)
-    c = phys_to_px(cal, np.array(0.0), np.array(cal["zc_mm"]))
-    ax.plot(*c, "c+", ms=18, mew=2)
-    if cal.get("box_mm"):
-        bx = apply_h(np.asarray(cal["H"]), np.asarray(cal["box_mm"]))
-        ax.plot(bx[:, 0], bx[:, 1], "c-", lw=1.0)
+    draw_overlay(ax, cal)
     ax.set_xlim(0, W_)
     ax.set_ylim(H_, 0)
     ax.set_title(f"{os.path.basename(cal['target'])} — {cal['scale_px_mm']:.2f} px/mm, "

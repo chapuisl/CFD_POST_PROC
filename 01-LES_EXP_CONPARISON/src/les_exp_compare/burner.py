@@ -1,108 +1,118 @@
-"""Drawing of the burner below z = 0.
+"""Drawing of the burner shown below z = 0 (as in the experimental papers).
 
-The drawing is a cut of the fluid domain (e.g. a ParaView screenshot): the chamber at the top,
-the injector below it. Pixels darker than burner.threshold are fluid (burner.dark_is = "fluid")
-or solid (burner.dark_is = "solid"). Only the solid parts below z = 0 are drawn (opaque); the
-fluid parts get burner.fluid_color ("" = transparent).
-
-Placement (automatic):
-    z = 0        last row where the fluid is wider than 80 % of its maximum width (chamber
-                 back plane)
-    axis y = 0   centre of the injector (fluid span just below z = 0)
-    scale        burner.injector_width_mm (fluid span of the injector) or
-                 burner.chamber_width_mm  (fluid span of the chamber), isotropic
-or explicit: burner.extent_mm = [y_min, y_max, z_min, z_max] of the whole drawing.
-With burner.extend = true the last row is repeated down to domain.z_min.
+The drawing (default: burner_hylon.png shipped with the package) is placed with lengths taken
+from the LES:
+    z = 0        burner.z0_row: image row of the chamber back plane; "auto" = first row where
+                 the outer parts of the drawing (plates) start; parts of the burner above it
+                 (injector lip) are drawn above z = 0, the white background is transparent
+    axis y = 0   centre of the injector body (the part of the drawing whose grey level differs
+                 from the plates)
+    scale        width of that body = burner.injector_width_mm, or "auto": the width of the
+                 injector passage of the LES just below the back plane (cut x = 0)
+The drawing is extended (edge pixels repeated) to cover the whole figure below z = 0.
 """
 from __future__ import annotations
 
 import os
+from importlib import resources
 
 import cv2
-import matplotlib.colors as mcolors
 import numpy as np
+from scipy.ndimage import binary_closing
 
 from .los_average import fail
 
-
-# Description : First and last column of a boolean row (or of the union of several rows).
-#@input  : m (np.ndarray bool) : row(s)
-#@return: tuple (first, last) or None
-def _span(m: np.ndarray):
-    cols = np.flatnonzero(m.any(axis=0) if m.ndim == 2 else m)
-    return (cols[0], cols[-1]) if cols.size else None
+DEFAULT_DRAWING = "burner_hylon.png"
 
 
-# Description : Read the burner drawing and place it in physical coordinates.
+# Description : Path of the burner drawing (paths.burner or the drawing of the package).
 #@input  : cfg (dict) : parameters
-#@return: tuple (rgba (H, W, 4) float, extent [y0, y1, z0, z1] mm, info dict) or None
-def load_burner(cfg: dict):
-    path, bc = cfg["paths"]["burner"], cfg["burner"]
-    if not path or bc["draw_on"] == "none":
-        return None
+#@return: str : path
+def drawing_path(cfg: dict) -> str:
+    if cfg["paths"]["burner"]:
+        return cfg["paths"]["burner"]
+    return str(resources.files(__package__).joinpath(DEFAULT_DRAWING))
+
+
+# Description : Width of the injector passage of the LES just below the back plane: below z = 0
+#               all the fluid of the cut x = 0 is in the injector, so the width is the span of
+#               the fluid, median over z in [-2, -0.3] mm.
+#@input  : cut (tuple) : (ys, zs, val, frac) of the cut, z = 0 at the back plane
+#@return: tuple (width [mm], centre y [mm]) or (None, None)
+def les_injector_width(cut):
+    ys, zs, _, frac = cut
+    widths, centres = [], []
+    for k in np.flatnonzero((zs >= -2.0) & (zs <= -0.3)):
+        yf = ys[frac[k] > 0.5]
+        if yf.size:
+            widths.append(yf.max() - yf.min())
+            centres.append(0.5 * (yf.max() + yf.min()))
+    if not widths:
+        return None, None
+    return float(np.median(widths)), float(np.median(centres))
+
+
+# Description : Read the drawing, find z = 0 and the injector body, place the drawing in mm.
+#@input  : cfg (dict) : parameters
+#@input  : width_mm (float) : physical width of the injector body [mm]
+#@input  : rmax (float) : half width of the figure [mm]
+#@input  : zmin (float) : bottom of the figure [mm]
+#@input  : y_c (float) : y of the injector axis in the figure [mm]
+#@return: tuple (rgba (H, W, 4) float, extent [y0, y1, z0, z1] mm, info dict)
+def load_drawing(cfg: dict, width_mm: float, rmax: float, zmin: float, y_c: float = 0.0):
+    path = drawing_path(cfg)
     if not os.path.isfile(path):
-        fail(f"paths.burner not found: {path}")
-    a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        fail(f"burner drawing not found: {path}")
+    a = cv2.imread(path, cv2.IMREAD_COLOR)
     if a is None:
         fail(f"cannot read the burner drawing {path}")
-    if a.dtype != np.uint8:
-        a = cv2.normalize(a, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-    if a.ndim == 2:
-        a = cv2.cvtColor(a, cv2.COLOR_GRAY2BGRA)
-    elif a.shape[2] == 3:
-        a = cv2.cvtColor(a, cv2.COLOR_BGR2BGRA)
-    gray = cv2.cvtColor(a[..., :3], cv2.COLOR_BGR2GRAY)
-    dark = (gray < bc["threshold"]) & (a[..., 3] > 127)
-    fluid = dark if bc["dark_is"] == "fluid" else ~dark
-    if not fluid.any() or fluid.all():
-        fail(f"cannot separate fluid and solid in {path} (burner.threshold = {bc['threshold']})")
-    H, W = fluid.shape
-    width = fluid.sum(axis=1)
+    gray = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+    H, W = gray.shape
+    outer = np.r_[np.arange(0, W // 10), np.arange(W - W // 10, W)]
 
-    info = {}
-    if bc["extent_mm"] is not None:
-        extent = [float(v) for v in bc["extent_mm"]]
-        z0_row = int(round(extent[3] / (extent[3] - extent[2]) * H))
-        info["mode"] = "burner.extent_mm"
-    else:
-        wide = np.flatnonzero(width > 0.8 * width.max())
-        z0_row = wide[-1] + 1                                     # first row below the chamber
-        if z0_row >= H - 2:
-            fail(f"no injector below the chamber in {path}")
-        # injector: median span of the rows between 5 % and 40 % of the depth below z = 0
-        d = H - z0_row
-        spans = [_span(fluid[r]) for r in range(z0_row + max(1, d // 20), z0_row + max(2, 2 * d // 5))]
-        spans = np.array([sp for sp in spans if sp is not None], dtype=float)
-        if spans.size == 0:
-            fail(f"no injector found below z = 0 in {path}")
-        inj_w = float(np.median(spans[:, 1] - spans[:, 0] + 1))
-        axis_px = float(np.median(0.5 * (spans[:, 0] + spans[:, 1] + 1)))
-        cham = _span(fluid[wide[0]:wide[-1] + 1])
-        if bc["injector_width_mm"]:
-            s = inj_w / float(bc["injector_width_mm"])
-            ref = "burner.injector_width_mm"
-        elif bc["chamber_width_mm"]:
-            s = (cham[1] - cham[0] + 1) / float(bc["chamber_width_mm"])
-            ref = "burner.chamber_width_mm"
-        else:
-            fail("scale of the burner drawing: set burner.injector_width_mm, "
-                 "burner.chamber_width_mm or burner.extent_mm")
-        extent = [-axis_px / s, (W - axis_px) / s, -(H - z0_row) / s, z0_row / s]
-        info.update(mode=ref, scale_px_mm=s, z0_row=int(z0_row), axis_px=axis_px,
-                    injector_px=inj_w, chamber_px=int(cham[1] - cham[0] + 1))
+    z0 = cfg["burner"]["z0_row"]
+    if z0 == "auto":                                    # first row of the plates
+        rows = np.flatnonzero((gray[:, outer] < 200).mean(axis=1) > 0.5)
+        z0 = int(rows[0]) if rows.size else 0
+    z0 = int(z0)
+    if not 0 <= z0 < H - 2:
+        fail(f"burner.z0_row = {z0} is outside the drawing ({H} rows)")
 
-    # extension of the bottom rows down to domain.z_min (straight injector walls)
-    z_min = cfg["domain"]["z_min"]
-    if bc["extend"] and z_min < extent[2]:
-        s_z = H / (extent[3] - extent[2])                          # px / mm along z
-        n_add = int(np.ceil((extent[2] - z_min) * s_z)) + 1
-        fluid = np.vstack([fluid, np.repeat(fluid[-1:], n_add, axis=0)])
-        extent[2] -= n_add / s_z
-        H += n_add
-        info["extended_mm"] = n_add / s_z
-    rgba = np.zeros((H, W, 4))
-    below = np.arange(H)[:, None] >= z0_row                       # nothing drawn above z = 0
-    rgba[(~fluid) & below] = (*mcolors.to_rgb(bc["solid_color"]), 1.0)
-    if bc["fluid_color"]:
-        rgba[fluid & below] = (*mcolors.to_rgb(bc["fluid_color"]), 1.0)
-    return rgba, extent, info
+    # injector body: columns whose grey level (lower part of the drawing) differs from the plates
+    g = cv2.blur(gray, (9, 9)).astype(float)
+    col = np.median(g[z0 + (H - z0) // 3:], axis=0)
+    plate = np.median(col[outer])
+    body = np.abs(col - plate) > 25
+    gap = max(3, W // 40)                               # outline strokes inside the body
+    body = binary_closing(np.pad(body, gap), np.ones(2 * gap + 1, bool))[gap:-gap]
+    c = W // 2
+    if not body[c]:
+        cols = np.flatnonzero(body)
+        if cols.size == 0:
+            fail(f"injector body not found in {path}")
+        c = cols[np.argmin(np.abs(cols - W / 2))]
+    lo = hi = c
+    while lo > 0 and body[lo - 1]:
+        lo -= 1
+    while hi < W - 1 and body[hi + 1]:
+        hi += 1
+    width_px = hi - lo + 1
+    axis_px = 0.5 * (lo + hi + 1)
+    s = width_px / width_mm                             # px / mm
+
+    rgba = np.dstack([a[:, :, ::-1].astype(float) / 255.0, np.ones((H, W))])
+    white = (a.min(axis=2) > 235)
+    white[z0:] = False
+    rgba[white, 3] = 0.0                                # background above z = 0: transparent
+    # extend (edge pixels) so that the drawing covers [-rmax, rmax] x [zmin, 0]
+    left = max(0, int(np.ceil((rmax + y_c - axis_px / s) * s)) + 1)
+    right = max(0, int(np.ceil((rmax - y_c - (W - axis_px) / s) * s)) + 1)
+    down = max(0, int(np.ceil((-zmin - (H - z0) / s) * s)) + 1)
+    rgba = np.pad(rgba, ((0, down), (left, right), (0, 0)), mode="edge")
+    axis_px += left
+    Hn, Wn = rgba.shape[:2]
+    extent = [y_c - axis_px / s, y_c + (Wn - axis_px) / s, -(Hn - z0) / s, z0 / s]
+    opaque = np.flatnonzero((rgba[..., 3] > 0).any(axis=1))
+    top_mm = (z0 - opaque[0]) / s if opaque.size else 0.0      # top of the burner (lip)
+    return rgba, extent, dict(path=path, width_px=width_px, scale_px_mm=s, width_mm=width_mm,
+                              z0_row=z0, top_mm=float(top_mm))

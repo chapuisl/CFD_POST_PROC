@@ -1,0 +1,47 @@
+# =========================================================================================
+#  les-exp-compare : essential parameters          (every setting: --init-full)
+#  Run with:   les-exp-compare parameters.toml
+#  Relative paths are relative to the folder of THIS file.
+#  Any setting of the full template can be added here; the others keep their default.
+#
+#  Several figures in one run: experiment_file, field, cmap, threshold_min and threshold_max
+#  can be lists ["a", "b"].
+#  Lists are paired by position (1st image with 1st field and 1st cmap, ...); a single value
+#  is used for every figure. Output names are automatic: <output_folder>/<image>_<field>.png
+# =========================================================================================
+
+[paths]
+target            = "../STD.tif"                 # calibration target, SAME camera as the images
+calibration       = "calib_OH.json"              # saved calibration of this camera; if it does
+                                                 # not exist, a window opens on the target: click
+                                                 # z = 0 and the axis y = 0 (--recalibrate: redo)
+experiment_folder = "../"                        # folder of the experimental images
+experiment_file   = ["OH-anchored.tif", "NH2-anchored.tif"]   # one or several images
+mesh              = "MESH/mesh.h5"               # AVBP mesh
+solution          = "SOLUT/sol_ave.h5"           # AVBP averaged solution
+los_file          = ""                           # LOS file already computed ("" = computed in
+                                                 # LOS_SAVE/, then reused by the next figures)
+output_folder     = "RESULTS"                    # figures: <image>_<field>.png / .pdf / _data.h5
+
+[les]
+field    = ["YOH", "YNH2"]                       # field(s) of Average/, paired with the images
+fraction = "Y"                                   # species: "Y" mass fraction, "X" mole fraction
+
+[domain]                                         # [mm]; commented out = extent of the LES
+z_min = -10.0                                    # below 0: drawing of the burner
+z_max = 45.0
+# r_max = 35.0
+
+[processing]
+mode = "los"                                     # "los" or "abel"
+
+[figure]
+cmap      = ["Cool to Warm", "Inferno"]          # one per figure, or one for all; "" = asked
+log       = false                                # true: logarithmic colour scale
+threshold_min = ""                               # hide normalised values below it, e.g. 0.05;
+                                                 # one per figure: [0.05, 0.1]; "" = none
+threshold_max = ""                               # hide normalised values above it (same rules)
+
+# Colour maps of ParaView (exact names, without case); any matplotlib name works too
+# ("hot", "inferno" ...), "_r" at the end reverses a map:
+#   {PARAVIEW_CMAPS}

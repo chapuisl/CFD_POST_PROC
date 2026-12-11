@@ -38,3 +38,35 @@ def test_refine_saddles():
     r, ok = refine_saddles(sm, true + [1.5, -1.0], 4)
     assert ok.all()
     assert np.abs(r - true).max() < 0.6
+
+
+def test_interactive_calibration(monkeypatch):
+    """Clicks simulated: z = 0 and the axis placed on a synthetic target."""
+    from matplotlib import pyplot as plt
+    import les_exp_compare.calibration as C
+    img = synthetic()
+    b = C.detect_board(img, 1.0, (27, 27), True)
+    R = C.axes_permutation(b["J"])
+    cal = dict(H=b["H"].tolist(), centre_mm=b["centre_mm"].tolist(),
+               centre_px=b["centre_px"].tolist(), R=R.tolist(), box_mm=b["box_mm"],
+               scale_px_mm=14.2, zc_mm=None)
+    cx, cy = b["centre_px"]
+    z0_row = cy + 20.0 * 14.2                     # z = 0 drawn 20 mm below the board centre
+    axis_col = cx - 0.5 * 14.2                    # axis 0.5 mm left of the board centre
+    clicks = iter([[(cx + 3, z0_row - 4)], [(cx, z0_row)],          # z = 0: rough, precise
+                   [(axis_col + 5, cy)], [(axis_col, cy)]])          # axis: rough, precise
+    monkeypatch.setattr(C, "interactive_backend", lambda: "Agg")
+    monkeypatch.setattr(plt, "ginput", lambda *a, **k: next(clicks))
+    monkeypatch.setattr(plt, "waitforbuttonpress", lambda *a, **k: False)   # accept
+    C.interactive_calibration(img, cal)
+    assert abs(cal["zc_mm"] - 20.0) < 0.15
+    assert abs(cal["y0_mm"] + 0.5) < 0.1
+    p = C.phys_to_px(cal, np.array(0.0), np.array(cal["zc_mm"]))   # axis at the clicked row
+    assert np.hypot(p[0] - axis_col, p[1] - cy) < 1.0
+    q = C.phys_to_px(cal, np.array(-cal["y0_mm"]), np.array(0.0))   # z = 0 below the centre
+    assert np.hypot(q[0] - cx, q[1] - z0_row) < 8.0                # (target rotated 1.5 deg)
+
+    clicks2 = iter([[(cx, z0_row)], [(cx, z0_row)], []])            # Enter: keep the centre
+    monkeypatch.setattr(plt, "ginput", lambda *a, **k: next(clicks2))
+    C.interactive_calibration(img, cal)
+    assert cal["y0_mm"] == 0.0

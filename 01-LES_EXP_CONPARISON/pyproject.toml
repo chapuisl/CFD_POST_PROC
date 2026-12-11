@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "les-exp-compare"
-version = "0.2.0"
+version = "0.7.0"
 description = "Half/half comparison images: LES (AVBP, line of sight or Abel) vs experimental camera images"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -30,4 +30,4 @@ los-average = "les_exp_compare.los_average:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-les_exp_compare = ["parameters_template.toml"]
+les_exp_compare = ["parameters_simple.toml", "parameters_full.toml", "burner_hylon.png", "paraview_colormaps.json"]
